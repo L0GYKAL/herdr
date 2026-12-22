@@ -1,0 +1,7 @@
+{
+  "uuid": "herdr-focus@tala.family",
+  "name": "Herdr Notification Focus",
+  "description": "Present the Ghostty window hosting a clicked Herdr notification.",
+  "shell-version": ["51"],
+  "version": 1
+}

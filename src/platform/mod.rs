@@ -597,6 +597,15 @@ mod fallback;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub use fallback::*;
 
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn show_targeted_desktop_notification<F: std::future::Future<Output = ()>>(
+    title: &str,
+    body: Option<&str>,
+    _activate: impl FnOnce() -> F,
+) -> std::io::Result<bool> {
+    show_desktop_notification(title, body)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Option<String> {
     if job.process_group_id != child_pid
@@ -1056,4 +1065,10 @@ pub(crate) fn shared_ssh_control_path(
         std::io::ErrorKind::Unsupported,
         "interactive SSH recovery requires Unix OpenSSH multiplexing",
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn present_notification_terminal(_title: Option<&str>) {
+    #[cfg(windows)]
+    foreground_desktop_notification_host();
 }

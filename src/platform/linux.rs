@@ -1003,12 +1003,98 @@ fn show_desktop_notification_with_command(
         return Ok(false);
     }
 
-    let mut cmd = command("notify-send");
-    cmd.arg("--app-name").arg("Herdr").arg("--").arg(title);
+    run_notification_command(notification_command(
+        command("notify-send"),
+        title,
+        body,
+        false,
+    ))
+}
+
+fn notification_command(
+    mut cmd: Command,
+    title: &str,
+    body: Option<&str>,
+    actionable: bool,
+) -> Command {
+    cmd.args(["--app-name", "Herdr"]);
+    if actionable {
+        cmd.args(["--action", "default=Open", "--wait"]);
+    }
+    cmd.arg("--").arg(title);
     if let Some(body) = body.filter(|body| !body.is_empty()) {
         cmd.arg(body);
     }
-    run_notification_command(cmd)
+    cmd
+}
+
+fn notification_clicked(stdout: &[u8]) -> bool {
+    matches!(stdout, b"default\n" | b"default")
+}
+
+pub(crate) fn show_targeted_desktop_notification<F>(
+    title: &str,
+    body: Option<&str>,
+    activate: impl FnOnce() -> F + Send + 'static,
+) -> std::io::Result<bool>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Ok(false);
+    }
+    // Each outstanding action holds a notify-send process until dismissed.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return show_desktop_notification(title, body);
+    };
+    let cmd = notification_command(Command::new("notify-send"), title, body, true);
+    let fallback = notification_command(Command::new("notify-send"), title, body, false);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let mut cmd = tokio::process::Command::from(cmd);
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3600), cmd.output()).await;
+        if let Ok(Ok(output)) = result {
+            if !output.status.success() {
+                // Older libnotify versions reject --action.
+                let _ = tokio::process::Command::from(fallback)
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            } else if notification_clicked(&output.stdout) {
+                activate().await;
+            }
+        }
+    });
+    Ok(true)
+}
+
+#[test]
+fn notification_action_uses_default_and_keeps_text_literal() {
+    let cmd = notification_command(Command::new("notify-send"), "--title", Some("-body"), true);
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        [
+            "--app-name",
+            "Herdr",
+            "--action",
+            "default=Open",
+            "--wait",
+            "--",
+            "--title",
+            "-body"
+        ]
+    );
+    assert!(notification_clicked(b"default\n"));
+    assert!(!notification_clicked(b""));
+    assert!(!notification_clicked(b"other\n"));
+    assert!(!notification_clicked(b"default\nother\n"));
 }
 
 fn run_notification_command(mut command: Command) -> std::io::Result<bool> {
@@ -2232,4 +2318,63 @@ mod tests {
         assert!(argv[2].contains("EDITOR:-vi"));
         assert!(argv[2].contains("/tmp/herdr scrollback.txt"));
     }
+}
+
+// Ghostty's GTK runtime groups each terminal under its owning app scope.
+// Resolve the local client, never a remote pane's process or notification text.
+fn ghostty_host_pid(cgroup: &str) -> Option<u32> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let (parent, _) = path.split_once("/surfaces/")?;
+    parent
+        .rsplit('/')
+        .next()?
+        .strip_prefix("app-ghostty-transient-")?
+        .strip_suffix(".scope")?
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+pub(crate) fn present_notification_terminal(title: Option<&str>) {
+    let title = title.unwrap_or("herdr").to_owned();
+    tokio::spawn(async move {
+        let request = async {
+            let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+            let pid = ghostty_host_pid(&group)?;
+            let bus = zbus::Connection::session().await.ok()?;
+            let reply = bus
+                .call_method(
+                    Some("org.gnome.Shell"),
+                    "/org/gnome/Shell/Extensions/HerdrFocus",
+                    Some("org.gnome.Shell.Extensions.HerdrFocus"),
+                    "Present",
+                    &(pid, title),
+                )
+                .await
+                .ok()?;
+            reply.body().deserialize::<bool>().ok()
+        };
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), request).await,
+            Ok(Some(true))
+        ) {
+            tracing::debug!("Herdr notification host could not be presented");
+        }
+    });
+}
+
+#[test]
+fn notification_uses_only_the_ghostty_host_scope() {
+    assert_eq!(
+        ghostty_host_pid("0::/app.slice/app-ghostty-transient-123.scope/surfaces/456.scope"),
+        Some(123)
+    );
+    assert_eq!(
+        ghostty_host_pid("0::/app.slice/app-other-123.scope/surfaces/456.scope"),
+        None
+    );
+    assert_eq!(
+        ghostty_host_pid("0::/app-ghostty-transient-123.scope"),
+        None
+    );
 }

@@ -52,7 +52,7 @@ fn show_untargeted_system_notification(title: &str, body: Option<&str>) -> io::R
 pub(super) fn handle_shell_notification_effects(
     effects: Vec<shell::ClientShellNotificationEffect>,
     sound_config: &crate::config::SoundConfig,
-    #[cfg(windows)] event_tx: &tokio::sync::mpsc::Sender<super::events::ClientLoopEvent>,
+    event_tx: &tokio::sync::mpsc::Sender<super::events::ClientLoopEvent>,
 ) {
     for effect in effects {
         match effect {
@@ -71,19 +71,37 @@ pub(super) fn handle_shell_notification_effects(
             shell::ClientShellNotificationEffect::System {
                 title,
                 body,
-                #[cfg(windows)]
                 target,
             } => {
-                #[cfg(windows)]
                 let result = show_system_notification(&title, body.as_deref(), target, event_tx);
-                #[cfg(not(windows))]
-                let result = crate::platform::show_desktop_notification(&title, body.as_deref());
                 if let Err(err) = result {
                     warn!(err = %err, "failed to emit system notification");
                 }
             }
         }
     }
+}
+
+#[cfg(not(windows))]
+fn show_system_notification(
+    title: &str,
+    body: Option<&str>,
+    target: Option<shell::ClientSystemNotificationTarget>,
+    event_tx: &tokio::sync::mpsc::Sender<super::events::ClientLoopEvent>,
+) -> io::Result<bool> {
+    let Some(target) = target else {
+        return show_untargeted_system_notification(title, body);
+    };
+    let tx = event_tx.downgrade();
+    crate::platform::show_targeted_desktop_notification(title, body, move || async move {
+        if let Some(tx) = tx.upgrade() {
+            let _ = tx
+                .send(super::events::ClientLoopEvent::NotificationActivated(
+                    target,
+                ))
+                .await;
+        }
+    })
 }
 
 #[cfg(windows)]

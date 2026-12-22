@@ -679,6 +679,7 @@ async fn run_client_loop(
     );
     #[cfg(windows)]
     let mut stdin_open = true;
+    let mut notification_window_title = None;
     while !should_quit.load(Ordering::Acquire) {
         if pending_activation.is_none() {
             if let Some(reload) = pending_catalog.take() {
@@ -1248,12 +1249,13 @@ async fn run_client_loop(
                 }
                 // Direct terminal attach is Unix-only; every Windows client uses ClientShell.
             }
-            #[cfg(windows)]
             ClientLoopEvent::NotificationActivated(target) => {
                 if let Some(shell) = state.shell.as_mut() {
                     let outcome = shell.activate_system_notification(target);
                     if !outcome.actions.is_empty() {
-                        crate::platform::foreground_desktop_notification_host();
+                        crate::platform::present_notification_terminal(
+                            notification_window_title.as_deref(),
+                        );
                     }
                     let frame = outcome
                         .repaint
@@ -1840,7 +1842,6 @@ async fn run_client_loop(
                             handle_shell_notification_effects(
                                 effects,
                                 &state.sound_config,
-                                #[cfg(windows)]
                                 &event_tx,
                             );
                             if let Some(frame) = frame {
@@ -2026,6 +2027,7 @@ async fn run_client_loop(
                             &mut io::stdout(),
                             title.as_deref(),
                         );
+                        notification_window_title = title;
                     }
                     ServerMessage::ReloadSoundConfig => apply_reload(
                         &mut state,
@@ -2356,12 +2358,7 @@ async fn run_client_loop(
                             .flatten();
                         (effects, outcome, frame)
                     };
-                    handle_shell_notification_effects(
-                        effects,
-                        &state.sound_config,
-                        #[cfg(windows)]
-                        &event_tx,
-                    );
+                    handle_shell_notification_effects(effects, &state.sound_config, &event_tx);
                     if finish_client_shell_input(
                         &mut state,
                         outcome,
