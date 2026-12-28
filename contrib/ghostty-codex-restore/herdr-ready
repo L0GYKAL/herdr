@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+"""Ghostty cold start. Keep Herdr's saved panes untouched until Codex is ready."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+HOME = Path.home()
+HERDR = str(HOME / '.local/share/mise/installs/herdr/global/herdr')
+CODEX = str(HOME / '.local/bin/codex')
+SAVE = HOME / '.config/herdr/session.json'
+
+
+def running():
+    result = sp.run([HERDR, 'session', 'list'], capture_output=True, text=True, timeout=5, check=True)
+    return any(s.split()[:2] == ['default', 'running'] for s in result.stdout.splitlines())
+
+
+def has_codex():
+    if not SAVE.exists():
+        return False
+    data = json.loads(SAVE.read_bytes())
+    return any((pane.get('agent_session') or {}).get('agent') == 'codex'
+               for workspace in data['workspaces'] for tab in workspace['tabs']
+               for pane in tab['panes'].values())
+
+
+def timeout(*_):
+    raise TimeoutError()
+
+
+def account_ready():
+    # Keep account responses in memory only. Do not refresh credentials or start a thread.
+    p = sp.Popen([CODEX, 'app-server'], stdin=sp.PIPE, stdout=sp.PIPE,
+                 stderr=sp.DEVNULL, text=True, cwd=HOME)
+    def rpc(method, params, ident=None):
+        msg = dict(method=method, params=params)
+        if ident is not None:
+            msg['id'] = ident
+        print(json.dumps(msg), file=p.stdin, flush=True)
+        if ident is None:
+            return
+        for line in p.stdout:
+            response = json.loads(line)
+            if response.get('id') == ident:
+                return response.get('result')
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(15)
+        if not rpc('initialize', {'clientInfo': {'name':'herdr_restore','version':'1.0'}}, 1):
+            return False
+        rpc('initialized', {})
+        result = rpc('account/read', {'refreshToken':False}, 2)
+        return bool(result and (result.get('account') or result.get('requiresOpenaiAuth') is False))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        try:
+            p.stdin.close()
+            p.wait(timeout=2)
+        except (OSError, sp.TimeoutExpired):
+            p.kill()
+            p.wait()
+        p.stdout.close()
+
+
+def ready():
+    # TLS handshake catches offline startup even if account/read uses cached routing.
+    check = sp.run(['/usr/bin/curl','-q','-s','-o','/dev/null','--max-time','5',
+                    '--head','https://chatgpt.com/'], timeout=7)
+    return not check.returncode and account_ready()
+
+
+def wait_for_restore():
+    delay = 2
+    announced = False
+    while True:
+        try:
+            if running() or not has_codex():
+                return
+            if not announced:
+                print("Checking Codex before restoring saved panes. Ctrl+C opens a local shell.", flush=True)
+                announced = True
+            if ready():
+                return
+        except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+            pass
+        print(f'Waiting for network and Codex account access. Retrying in {delay}s. Ctrl+C opens a local shell.', flush=True)
+        time.sleep(delay)
+        delay = min(15, delay * 2)
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['--check']:
+            sys.exit(0 if ready() else 1)
+        wait_for_restore()
+    except KeyboardInterrupt:
+        print('\nSaved panes unchanged. Run herdr-ready to reconnect.')
+        os.execl('/usr/bin/zsh', 'zsh', '-l')
+    os.execl(HERDR, 'herdr', 'session', 'attach', 'default')
